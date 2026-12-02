@@ -4,7 +4,22 @@
  * Run this project under seemore.co.ltd@gmail.com.
  * Store the Slack incoming webhook URL in Script Properties as SLACK_WEBHOOK_URL.
  */
+const GMAIL_TO_SLACK_SENT_PREFIX = "GMAIL_TO_SLACK_SENT_";
+const GMAIL_TO_SLACK_SENT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+// Keep the private support thread subject out of the public repository.
+const GMAIL_TO_SLACK_EXCLUDED_SUBJECT_SHA256 = "IF0vlKK/lltRqMj6hYFVAbqWW1NRVfEFDM4BTH47Sfk=";
+
 function forwardLabeledGmailToSlack() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(0)) return;
+  try {
+    forwardLabeledGmailToSlack_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function forwardLabeledGmailToSlack_() {
   const startAt = getGmailToSlackStartAt_();
   const TARGET_LABEL = "転送";
   const DONE_LABEL = "slack転送済み";
@@ -13,9 +28,13 @@ function forwardLabeledGmailToSlack() {
   const targetLabel = GmailApp.getUserLabelByName(TARGET_LABEL);
   if (!targetLabel) return;
 
-  let doneLabel = GmailApp.getUserLabelByName(DONE_LABEL);
-  if (!doneLabel) {
-    doneLabel = GmailApp.createLabel(DONE_LABEL);
+  const properties = PropertiesService.getScriptProperties();
+  const sent = properties.getProperties();
+  const cutoff = Date.now() - GMAIL_TO_SLACK_SENT_RETENTION_MS;
+  for (const key of Object.keys(sent)) {
+    if (key.startsWith(GMAIL_TO_SLACK_SENT_PREFIX) && Number(sent[key]) < cutoff) {
+      properties.deleteProperty(key);
+    }
   }
 
   const threads = targetLabel.getThreads();
@@ -23,7 +42,13 @@ function forwardLabeledGmailToSlack() {
   threads.forEach(function(thread) {
     const messages = thread.getMessages();
     const message = messages[messages.length - 1];
-    if (message.getDate().getTime() <= startAt) return;
+    if (!isGmailToSlackMessageEligible_(message, startAt)) return;
+
+    const sentKey = GMAIL_TO_SLACK_SENT_PREFIX + message.getId();
+    if (hasGmailToSlackDoneLabel_(thread, DONE_LABEL) || sent[sentKey]) {
+      completeGmailToSlackThread_(thread, targetLabel, DONE_LABEL);
+      return;
+    }
 
     const subject = message.getSubject() || "(件名なし)";
     const from = message.getFrom() || "";
@@ -55,12 +80,44 @@ function forwardLabeledGmailToSlack() {
     });
 
     if (res.getResponseCode() === 200) {
-      thread.removeLabel(targetLabel);
-      thread.addLabel(doneLabel);
+      try {
+        properties.setProperty(sentKey, String(Date.now()));
+      } finally {
+        completeGmailToSlackThread_(thread, targetLabel, DONE_LABEL);
+      }
     } else {
-      Logger.log("Slack送信失敗: " + res.getResponseCode() + " " + res.getContentText());
+      Logger.log("Slack送信失敗: " + res.getResponseCode());
     }
   });
+}
+
+function completeGmailToSlackThread_(thread, targetLabel, doneLabelName) {
+  if (!hasGmailToSlackDoneLabel_(thread, doneLabelName)) {
+    thread.addLabel(getOrCreateGmailLabel_(doneLabelName));
+  }
+  thread.removeLabel(targetLabel);
+}
+
+function hasGmailToSlackDoneLabel_(thread, doneLabelName) {
+  return thread.getLabels().some(label => label.getName() === doneLabelName);
+}
+
+function isGmailToSlackMessageEligible_(message, startAt) {
+  if (!message || message.getDate().getTime() <= startAt) return false;
+
+  const from = (message.getFrom() || "").trim().toLowerCase();
+  const address = (from.match(/<([^<>]+)>\s*$/)?.[1] || from).trim();
+  const domain = address.split("@")[1];
+  const subject = (message.getSubject() || "").trim()
+    .replace(/^(?:(?:re|fwd?):\s*)+/i, "")
+    .trim()
+    .toLowerCase();
+  return address !== "hello@news.zipwp.com"
+    && address !== "cloudplatform-noreply@google.com"
+    && domain !== "newsletter.tp-link.com"
+    && Utilities.base64Encode(Utilities.computeDigest(
+      Utilities.DigestAlgorithm.SHA_256, subject, Utilities.Charset.UTF_8
+    )) !== GMAIL_TO_SLACK_EXCLUDED_SUBJECT_SHA256;
 }
 
 function scheduledGmailToSlack() {
@@ -79,18 +136,31 @@ function labelGmailToSlackTargets() {
 
 function labelGmailToSlackTargets_(targetLabel, targetLabelName, doneLabelName) {
   const startAt = getGmailToSlackStartAt_();
-  const query = buildGmailToSlackQuery_(targetLabelName, doneLabelName);
-  const threads = GmailApp.search(query, 0, 50);
-
+  const threads = findGmailToSlackCandidates_(targetLabelName, doneLabelName, startAt);
   Logger.log("転送ラベル付与対象: " + threads.length + "件");
-  threads.forEach(function(thread) {
-    const messages = thread.getMessages();
-    if (messages[messages.length - 1].getDate().getTime() <= startAt) return;
-    thread.addLabel(targetLabel);
-  });
+  threads.forEach(thread => thread.addLabel(targetLabel));
 }
 
-function buildGmailToSlackQuery_(targetLabelName, doneLabelName, options) {
+function findGmailToSlackCandidates_(targetLabelName, doneLabelName, startAt) {
+  const query = buildGmailToSlackQuery_(targetLabelName, doneLabelName, startAt);
+  const limit = 50;
+  const candidates = [];
+  for (let offset = 0; candidates.length < limit; offset += limit) {
+    const threads = GmailApp.search(query, offset, limit);
+    for (const thread of threads) {
+      const messages = thread.getMessages();
+      if (!hasGmailToSlackDoneLabel_(thread, doneLabelName)
+          && isGmailToSlackMessageEligible_(messages[messages.length - 1], startAt)) {
+        candidates.push(thread);
+        if (candidates.length === limit) break;
+      }
+    }
+    if (threads.length < limit) break;
+  }
+  return candidates;
+}
+
+function buildGmailToSlackQuery_(targetLabelName, doneLabelName, startAt) {
   const parts = [
     "in:inbox",
     "newer_than:14d",
@@ -112,7 +182,7 @@ function buildGmailToSlackQuery_(targetLabelName, doneLabelName, options) {
   ];
 
   parts.push(`-label:${targetLabelName}`);
-  parts.push("after:" + Math.floor(getGmailToSlackStartAt_() / 1000));
+  parts.push("after:" + Math.floor(startAt / 1000));
 
   return parts.join(" ");
 }
@@ -160,9 +230,13 @@ function getGmailToSlackStatus() {
   const label = GmailApp.getUserLabelByName("転送");
   const threads = label ? label.getThreads() : [];
   let eligible = 0;
+  let pastExcluded = 0;
   threads.forEach(function(thread) {
     const messages = thread.getMessages();
-    if (messages[messages.length - 1].getDate().getTime() > startAt) eligible++;
+    const message = messages[messages.length - 1];
+    if (message && message.getDate().getTime() <= startAt) pastExcluded++;
+    if (!hasGmailToSlackDoneLabel_(thread, "slack転送済み")
+        && isGmailToSlackMessageEligible_(message, startAt)) eligible++;
   });
   const status = {
     start_at_jst: Utilities.formatDate(new Date(startAt), "Asia/Tokyo", "yyyy/MM/dd HH:mm:ss"),
@@ -170,8 +244,9 @@ function getGmailToSlackStatus() {
       return trigger.getHandlerFunction() === "scheduledGmailToSlack";
     }).length,
     labeled_eligible_count: eligible,
-    labeled_past_excluded_count: threads.length - eligible,
-    search_candidate_count_up_to_50: GmailApp.search(buildGmailToSlackQuery_("転送", "slack転送済み"), 0, 50).length
+    labeled_past_excluded_count: pastExcluded,
+    labeled_other_excluded_count: threads.length - eligible - pastExcluded,
+    search_candidate_count_up_to_50: findGmailToSlackCandidates_("転送", "slack転送済み", startAt).length
   };
   Logger.log(JSON.stringify(status));
   return status;
