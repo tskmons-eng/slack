@@ -10,6 +10,10 @@ for (const file of ['gmail_to_slack_notification.js', 'mail.js']) {
     const properties = { SLACK_WEBHOOK_URL: 'https://example.invalid/webhook' };
     if (value !== null) properties.GMAIL_TO_SLACK_START_AT = value;
     const events = [], threads = [], candidates = [], triggers = [];
+    const labelReads = [], senderPages = new Map(), senderHeaders = new Map();
+    const exclusionLabels = new Map();
+    const cacheEntries = new Map();
+    let cacheTime = 0;
     let locked = false;
     let responseCode = 200;
     const context = vm.createContext({
@@ -28,19 +32,45 @@ for (const file of ['gmail_to_slack_notification.js', 'mail.js']) {
         releaseLock: () => { locked = false; }
       }) },
       Session: { getActiveUser: () => ({ getEmail: () => 'seemore.co.ltd@gmail.com' }) },
+      CacheService: { getUserCache: () => ({
+        get: key => {
+          const entry = cacheEntries.get(key);
+          return entry && cacheTime < entry.expires ? entry.value : null;
+        },
+        put: (key, value, seconds) => cacheEntries.set(key, { value, expires: cacheTime + seconds })
+      }) },
       GmailApp: {
-        getUserLabelByName: name => ({ name, getThreads: () => threads }),
+        getUserLabelByName: name => {
+          if (!name.startsWith('slack除外/')) return { name, getThreads: () => threads };
+          labelReads.push(name);
+          return exclusionLabels.get(name) || null;
+        },
         createLabel: () => { throw Error('Unexpected label creation'); },
         search: (query, offset, limit) => {
           events.push(['search', query]);
           return candidates.slice(offset, offset + limit);
         }
       },
+      Gmail: { Users: { Messages: {
+        list: (account, options) => {
+          assert.equal(account, 'me');
+          assert.deepEqual(Array.from(options.labelIds), ['sender-label-id']);
+          return senderPages.get(options.pageToken) || {};
+        },
+        get: (account, id, options) => {
+          assert.equal(account, 'me');
+          assert.equal(options.format, 'metadata');
+          assert.deepEqual(Array.from(options.metadataHeaders), ['From']);
+          assert.ok(senderHeaders.has(id));
+          return { payload: { headers: [{ name: 'From', value: senderHeaders.get(id) }] } };
+        }
+      } } },
       UrlFetchApp: { fetch: (_, options) => {
         events.push(['send', JSON.parse(options.payload).text]);
         return { getResponseCode: () => responseCode };
       } },
       Utilities: {
+        newBlob: value => ({ getBytes: () => Buffer.from(value, 'utf8') }),
         formatDate: date => date.toISOString(),
         DigestAlgorithm: { SHA_256: 'sha256' },
         Charset: { UTF_8: 'utf8' },
@@ -69,6 +99,7 @@ for (const file of ['gmail_to_slack_notification.js', 'mail.js']) {
         getId: () => subject, getFrom: () => from, getPlainBody: () => 'body' };
       return {
         getMessages: () => [message],
+        getFirstMessageSubject: () => subject,
         getId: () => subject,
         getLabels: () => Array.from(labels, name => ({ getName: () => name })),
         addLabel: label => { labels.add(label.name); events.push(['add', subject, label.name]); },
@@ -76,6 +107,8 @@ for (const file of ['gmail_to_slack_notification.js', 'mail.js']) {
       };
     }
     return { context, properties, events, threads, candidates, triggers, thread,
+      exclusionLabels, labelReads, senderPages, senderHeaders,
+      advanceCacheTime: seconds => { cacheTime += seconds; },
       setLocked: value => { locked = value; },
       setResponseCode: value => { responseCode = value; } };
   }
@@ -157,6 +190,63 @@ for (const file of ['gmail_to_slack_notification.js', 'mail.js']) {
     h.candidates.push(completed);
     h.context.scheduledGmailToSlack();
     assert.deepEqual(h.events.filter(e => e[0] !== 'search'), [['remove', 'old delivery', '転送']]);
+  });
+
+  test(file + ': message sender and thread subject labels apply at both stages and in diagnostics', () => {
+    const h = harness();
+    h.exclusionLabels.set('slack除外/送信元', { getId: () => 'sender-label-id' });
+    h.senderPages.set(undefined, { messages: [{ id: 'marked' }], nextPageToken: 'next' });
+    h.senderPages.set('next', { messages: [{ id: 'also-marked' }] });
+    h.senderHeaders.set('marked', 'News <BLOCKED@example.invalid>');
+    h.senderHeaders.set('also-marked', 'another@example.invalid');
+
+    const make = (subject, from) => h.thread('2026-10-02', subject, from);
+    const subjectReference = make('  Re: Fwd: EXCLUDED topic  ');
+    const subjectOffsets = [];
+    h.exclusionLabels.set('slack除外/件名', { getThreads: (offset, limit) => {
+      subjectOffsets.push(offset);
+      return offset === 0 ? Array.from({ length: limit }, () => make('Other topic')) : [subjectReference];
+    } });
+    const excluded = [make('Other mail', 'blocked@example.invalid'),
+      make('Another mail', 'another@example.invalid'), make('fw: excluded TOPIC')];
+    const allowed = make('Excluded topic update', 'unlabeled-participant@example.invalid');
+    h.candidates.push(...excluded, allowed);
+    h.threads.push(...excluded, allowed);
+
+    const status = h.context.getGmailToSlackStatus();
+    assert.equal(status.labeled_eligible_count, 1);
+    assert.equal(status.labeled_other_excluded_count, 3);
+    assert.equal(status.search_candidate_count_up_to_50, 1);
+    h.context.scheduledGmailToSlack();
+    assert.deepEqual(subjectOffsets, [0, 50]);
+    assert.deepEqual(h.labelReads, ['slack除外/送信元', 'slack除外/件名']);
+    assert.deepEqual(h.events.filter(e => e[0] === 'add' && e[2] === '転送'),
+      [['add', 'Excluded topic update', '転送']]);
+    const sends = h.events.filter(e => e[0] === 'send');
+    assert.equal(sends.length, 1);
+    assert.match(sends[0][1], /Excluded topic update/);
+  });
+
+  test(file + ': caches missing labels and picks up label additions and removals after expiry', () => {
+    const h = harness();
+    const candidate = h.thread('2026-10-02', 'Restore after removal', 'blocked@example.invalid');
+    h.candidates.push(candidate);
+    const count = () => h.context.getGmailToSlackStatus().search_candidate_count_up_to_50;
+
+    assert.equal(count(), 1);
+    h.exclusionLabels.set('slack除外/送信元', { getId: () => 'sender-label-id' });
+    h.senderPages.set(undefined, { messages: [{ id: 'marked' }] });
+    h.senderHeaders.set('marked', 'blocked@example.invalid');
+    h.advanceCacheTime(899);
+    assert.equal(count(), 1);
+    h.advanceCacheTime(1);
+    assert.equal(count(), 0);
+
+    h.senderPages.clear();
+    assert.equal(count(), 0);
+    h.advanceCacheTime(900);
+    assert.equal(count(), 1);
+    assert.equal(h.labelReads.length, 6);
   });
 
   test(file + ': Slack success survives failed Gmail label update and lock overlap', () => {
